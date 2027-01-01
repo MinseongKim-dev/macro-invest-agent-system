@@ -10,9 +10,9 @@ from datetime import UTC, datetime
 from types import TracebackType
 from typing import Any
 
+import psycopg
 import pytest
 
-from src.agent.adapters.repositories import supabase_feature_store as module
 from src.agent.adapters.repositories.supabase_feature_store import SupabaseFeatureStore
 from src.domain.macro.enums import MacroIndicatorType, MacroSourceType
 from src.domain.macro.models import MacroFeature
@@ -63,7 +63,7 @@ def fake_conn(monkeypatch: pytest.MonkeyPatch) -> _FakeConnection:
         conn.connect_kwargs = kwargs
         return conn
 
-    monkeypatch.setattr(module.psycopg, "connect", _connect)
+    monkeypatch.setattr(psycopg, "connect", _connect)
     return conn
 
 
