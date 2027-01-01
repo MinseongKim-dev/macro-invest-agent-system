@@ -1,12 +1,13 @@
 """PostgreSQL-backed feature store repository for Supabase.
 
-Implements FeatureStoreRepositoryContract using psycopg2 for PostgreSQL
+Implements FeatureStoreRepositoryContract using psycopg (v3) for PostgreSQL
 access. Compatible with Supabase hosted PostgreSQL and any standard
 PostgreSQL 14+ instance.
 
 Setup:
-    1. Set SUPABASE_DB_URL environment variable
-    2. Call create_tables() once to set up the schema
+    1. Apply ``supabase/migrations/*.sql`` to the database (creates
+       ``feature_snapshots``).
+    2. Set the SUPABASE_DB_URL environment variable.
 """
 
 from __future__ import annotations
@@ -15,10 +16,9 @@ import json
 import os
 from collections.abc import Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import Any
 
-if TYPE_CHECKING:
-    import psycopg2
+import psycopg
 
 from src.core.contracts.feature_store_repository import FeatureStoreRepositoryContract
 from src.core.logging.logger import get_logger
@@ -27,20 +27,6 @@ from src.domain.macro.models import MacroFeature
 from src.pipelines.ingestion.models import FeatureSnapshot
 
 _log = get_logger(__name__)
-
-_CREATE_TABLE_SQL = """
-CREATE TABLE IF NOT EXISTS feature_snapshots (
-    snapshot_id     TEXT PRIMARY KEY,
-    country         TEXT NOT NULL,
-    source_id       TEXT NOT NULL,
-    ingested_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    features_count  INTEGER NOT NULL,
-    features_json   JSONB NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_snapshots_country_ingested
-    ON feature_snapshots (country, ingested_at DESC);
-"""
 
 
 class SupabaseFeatureStore(FeatureStoreRepositoryContract):
@@ -59,32 +45,20 @@ class SupabaseFeatureStore(FeatureStoreRepositoryContract):
                 "SupabaseFeatureStore requires a database URL. "
                 "Set the SUPABASE_DB_URL environment variable or pass db_url directly."
             )
-        self._conn: psycopg2.extensions.connection | None = None
+        self._conn: psycopg.Connection[Any] | None = None
 
-    def _get_connection(self) -> psycopg2.extensions.connection:
-        """Get or create a database connection."""
+    def _get_connection(self) -> psycopg.Connection[Any]:
+        """Get or create a database connection.
+
+        ``prepare_threshold=None`` turns off server-side prepared statements,
+        which Supabase's transaction pooler (port 6543) does not support.
+        """
         if self._conn is None or self._conn.closed:
-            try:
-                import psycopg2
-
-                conn = psycopg2.connect(self._db_url)
-                conn.autocommit = True
-                self._conn = conn
-            except ImportError as exc:
-                raise RuntimeError(
-                    "psycopg2 is required for SupabaseFeatureStore. "
-                    "Install with: pip install psycopg2-binary"
-                ) from exc
+            self._conn = psycopg.connect(self._db_url, autocommit=True, prepare_threshold=None)
         return self._conn
 
-    def create_tables(self) -> None:
-        """Create the feature_snapshots table if it doesn't exist."""
-        conn = self._get_connection()
-        with conn.cursor() as cur:
-            cur.execute(_CREATE_TABLE_SQL)
-        _log.info("supabase_tables_created")
-
-    def _features_to_json(self, features: list[MacroFeature]) -> list[dict]:  # type: ignore[type-arg]
+    @staticmethod
+    def _features_to_json(features: list[MacroFeature]) -> list[dict[str, Any]]:
         return [
             {
                 "indicator_type": f.indicator_type.value,
@@ -98,7 +72,8 @@ class SupabaseFeatureStore(FeatureStoreRepositoryContract):
             for f in features
         ]
 
-    def _json_to_features(self, features_json: list[dict]) -> list[MacroFeature]:  # type: ignore[type-arg]
+    @staticmethod
+    def _json_to_features(features_json: list[dict[str, Any]]) -> list[MacroFeature]:
         features = []
         for d in features_json:
             try:
@@ -118,9 +93,24 @@ class SupabaseFeatureStore(FeatureStoreRepositoryContract):
                 continue
         return features
 
+    @classmethod
+    def _row_to_snapshot(cls, row: Sequence[Any]) -> FeatureSnapshot:
+        sid, ctry, src_id, ingested_at, _count, feat_json = row
+        features = cls._json_to_features(
+            feat_json if isinstance(feat_json, list) else json.loads(feat_json)
+        )
+        return FeatureSnapshot(
+            snapshot_id=sid,
+            country=ctry,
+            source_id=src_id,
+            ingested_at=ingested_at,
+            features=features,
+        )
+
     async def save_snapshot(self, snapshot: object) -> None:
         """Persist a FeatureSnapshot to Supabase PostgreSQL."""
-        assert isinstance(snapshot, FeatureSnapshot)
+        if not isinstance(snapshot, FeatureSnapshot):
+            raise TypeError(f"Expected FeatureSnapshot, got {type(snapshot).__name__}")
         conn = self._get_connection()
         features_json = self._features_to_json(snapshot.features)
 
@@ -153,34 +143,8 @@ class SupabaseFeatureStore(FeatureStoreRepositoryContract):
 
     async def get_latest_snapshot(self, country: str) -> FeatureSnapshot | None:
         """Retrieve the most recent snapshot for a country."""
-        conn = self._get_connection()
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT snapshot_id, country, source_id, ingested_at,
-                       features_count, features_json
-                FROM feature_snapshots
-                WHERE country = %s
-                ORDER BY ingested_at DESC
-                LIMIT 1
-                """,
-                (country,),
-            )
-            row = cur.fetchone()
-            if row is None:
-                return None
-
-            sid, ctry, src_id, ingested_at, feat_count, feat_json = row
-            features = self._json_to_features(
-                feat_json if isinstance(feat_json, list) else json.loads(feat_json)
-            )
-            return FeatureSnapshot(
-                snapshot_id=sid,
-                country=ctry,
-                source_id=src_id,
-                ingested_at=ingested_at,
-                features=features,
-            )
+        snapshots = await self.list_snapshots(country, limit=1)
+        return snapshots[0] if snapshots else None
 
     async def list_snapshots(self, country: str, limit: int = 10) -> Sequence[FeatureSnapshot]:
         """List the most recent snapshots for a country."""
@@ -198,23 +162,7 @@ class SupabaseFeatureStore(FeatureStoreRepositoryContract):
                 (country, limit),
             )
             rows = cur.fetchall()
-
-        snapshots = []
-        for row in rows:
-            sid, ctry, src_id, ingested_at, feat_count, feat_json = row
-            features = self._json_to_features(
-                feat_json if isinstance(feat_json, list) else json.loads(feat_json)
-            )
-            snapshots.append(
-                FeatureSnapshot(
-                    snapshot_id=sid,
-                    country=ctry,
-                    source_id=src_id,
-                    ingested_at=ingested_at,
-                    features=features,
-                )
-            )
-        return snapshots
+        return [self._row_to_snapshot(row) for row in rows]
 
     def close(self) -> None:
         """Close the database connection."""
