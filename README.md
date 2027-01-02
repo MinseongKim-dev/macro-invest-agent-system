@@ -211,6 +211,7 @@ Aleph-One is a J.A.R.V.I.S.-style hybrid financial intelligence system. It inges
 ### Daily Macro Ingestion — Supabase
 - **One store** — FRED, Alpha Vantage and Yahoo Finance results are saved as one snapshot per run in the Supabase Postgres table `feature_snapshots` (schema: `supabase/migrations/`, row level security on).
 - **Scheduled job** — `.github/workflows/daily-ingest.yml` runs daily at 06:00 UTC and fails when nothing was collected or the save failed.
+- **Point-in-time data** — every published version of each FRED series is kept in `macro_observations` with the date it was first published, so a backtest can use only what was known on a given day (`macro_observations_as_of(series, date)`). Run the **ALFRED Backfill** workflow once to load the full history.
 - **Freshness alert** — `.github/workflows/data-freshness.yml` checks at 09:00 UTC; if the newest snapshot is older than 26 hours it fails and opens a `data-stale` issue, which it closes once fresh data arrives.
 - **Setup** — apply the migration to your Supabase project, then add the `SUPABASE_DB_URL` repository secret (Settings > Secrets and variables > Actions).
 

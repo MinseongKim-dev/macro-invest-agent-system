@@ -39,7 +39,10 @@ SNAPSHOT_SOURCE_ID = "multi_source"
 # Indicator assignments per source.
 # Each indicator is assigned to exactly one primary source to avoid conflicts.
 
+# GDP comes from FRED (GDPC1) rather than Alpha Vantage so that its revision
+# history is available through ALFRED (see point_in_time.py).
 FRED_INDICATORS: list[str] = [
+    MacroIndicatorType.GDP.value,
     MacroIndicatorType.INFLATION.value,
     MacroIndicatorType.UNEMPLOYMENT.value,
     MacroIndicatorType.PMI.value,
@@ -47,7 +50,6 @@ FRED_INDICATORS: list[str] = [
 ]
 
 ALPHA_VANTAGE_INDICATORS: list[str] = [
-    MacroIndicatorType.GDP.value,
     MacroIndicatorType.INTEREST_RATE.value,
 ]
 
