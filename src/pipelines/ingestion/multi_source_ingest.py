@@ -4,8 +4,15 @@ Coordinates data collection from all available sources (FRED, Alpha Vantage,
 Yahoo Finance) into a single unified snapshot.  Handles partial failures
 gracefully: if one source fails, data from other sources is still persisted.
 
+When ``SUPABASE_DB_URL`` is set, the snapshot is saved to the Supabase
+``feature_snapshots`` table (see ``supabase/migrations/``).  That table is the
+single store for ingested macro data.
+
 Usage:
-    python -m src.pipelines.ingestion.multi_source_ingest
+    python -m src.pipelines.ingestion.multi_source_ingest [summary.json]
+
+Exit code is 1 when no features were collected or when saving to Supabase
+failed, so a scheduled run shows up as failed instead of silently succeeding.
 
 Or import and call programmatically:
     from src.pipelines.ingestion.multi_source_ingest import run_multi_source_ingest
@@ -18,12 +25,16 @@ import asyncio
 import os
 from datetime import UTC, datetime
 
+from src.core.contracts.feature_store_repository import FeatureStoreRepositoryContract
 from src.core.contracts.macro_data_source import MacroDataSourceContract
 from src.core.logging.logger import get_logger
 from src.domain.macro.enums import MacroIndicatorType
 from src.domain.macro.models import MacroFeature
+from src.pipelines.ingestion.models import FeatureSnapshot
 
 _log = get_logger(__name__)
+
+SNAPSHOT_SOURCE_ID = "multi_source"
 
 # Indicator assignments per source.
 # Each indicator is assigned to exactly one primary source to avoid conflicts.
@@ -76,10 +87,18 @@ async def _fetch_from_source(
         return []
 
 
-async def run_multi_source_ingest(country: str = "US") -> dict[str, object]:
+async def run_multi_source_ingest(
+    country: str = "US",
+    store: FeatureStoreRepositoryContract | None = None,
+) -> dict[str, object]:
     """Run ingestion from all configured sources.
 
-    Returns a summary dict with counts and status per source.
+    Args:
+        country: Country code to ingest.
+        store: Where to save the resulting snapshot.  ``None`` skips saving.
+
+    Returns a summary dict with counts and status per source, plus
+    ``persisted`` (and ``snapshot_id`` when saved).
     Sources without API keys are skipped gracefully.
     """
     all_features: list[MacroFeature] = []
@@ -141,7 +160,20 @@ async def run_multi_source_ingest(country: str = "US") -> dict[str, object]:
         "total_features": len(all_features),
         "sources": source_status,
         "indicators": [f.indicator_type.value for f in all_features],
+        "persisted": False,
     }
+
+    if store is not None and all_features:
+        snapshot = FeatureSnapshot(
+            country=country, source_id=SNAPSHOT_SOURCE_ID, features=all_features
+        )
+        try:
+            await store.save_snapshot(snapshot)
+            summary["persisted"] = True
+            summary["snapshot_id"] = snapshot.snapshot_id
+        except Exception as exc:
+            _log.error("snapshot_save_failed", error=str(exc))
+            summary["persist_error"] = str(exc)
 
     _log.info(
         "multi_source_ingest_complete",
@@ -155,12 +187,44 @@ async def run_multi_source_ingest(country: str = "US") -> dict[str, object]:
     return summary
 
 
-if __name__ == "__main__":
-    import json
-    import sys
+def _store_from_env() -> FeatureStoreRepositoryContract | None:
+    """Build the Supabase store when SUPABASE_DB_URL is set."""
+    if not os.environ.get("SUPABASE_DB_URL"):
+        _log.warning("supabase_skipped", reason="SUPABASE_DB_URL not set")
+        return None
+    from src.agent.adapters.repositories.supabase_feature_store import SupabaseFeatureStore
 
-    out_path = sys.argv[1] if len(sys.argv) > 1 else "ingest_result.json"
-    result = asyncio.run(run_multi_source_ingest())
+    return SupabaseFeatureStore()
+
+
+def exit_code_for(summary: dict[str, object], store_configured: bool) -> int:
+    """Return 1 when the run collected nothing or failed to save, else 0."""
+    if summary.get("total_features") == 0:
+        return 1
+    if store_configured and not summary.get("persisted"):
+        return 1
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    """CLI entry point: ingest, save, write the summary file, return an exit code."""
+    import json
+
+    out_path = argv[1] if len(argv) > 1 else "ingest_result.json"
+    store = _store_from_env()
+    result = asyncio.run(run_multi_source_ingest(store=store))
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
-    _log.info("ingest_result_written", path=out_path, total_features=result.get("total_features", 0))
+    _log.info(
+        "ingest_result_written",
+        path=out_path,
+        total_features=result.get("total_features", 0),
+        persisted=result.get("persisted", False),
+    )
+    return exit_code_for(result, store_configured=store is not None)
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(main(sys.argv))

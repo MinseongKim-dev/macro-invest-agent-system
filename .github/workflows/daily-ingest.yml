@@ -1,14 +1,17 @@
 # .github/workflows/daily-ingest.yml
 #
-# Runs the multi-source ingestion pipeline once daily.
+# Runs the multi-source ingestion pipeline once daily and saves the snapshot
+# to Supabase Postgres (table feature_snapshots, see supabase/migrations/).
 # Collects macro data from FRED, Alpha Vantage, and Yahoo Finance.
 #
-# Required secrets (set in GitHub repo Settings > Secrets):
-#   - FRED_API_KEY: Your FRED API key
-#   - ALPHA_VANTAGE_API_KEY: Your Alpha Vantage API key
-#   - SUPABASE_DB_URL: (optional) Supabase PostgreSQL connection string
+# Required secrets (set in GitHub repo Settings > Secrets and variables > Actions):
+#   - SUPABASE_DB_URL: Supabase PostgreSQL connection string
+#   - FRED_API_KEY: Your FRED API key (optional; FRED is skipped without it)
+#   - ALPHA_VANTAGE_API_KEY: Your Alpha Vantage API key (optional)
 #
 # Yahoo Finance doesn't need an API key.
+# The run fails when no features were collected or the Supabase save failed.
+# .github/workflows/data-freshness.yml alerts when no snapshot arrives for 26h.
 
 name: Daily Macro Data Ingestion
 
@@ -18,12 +21,28 @@ on:
     - cron: "0 6 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-ingest
+  cancel-in-progress: false
+
 jobs:
   ingest:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
+      - name: Check Supabase secret
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "::error::SUPABASE_DB_URL secret is not set, so ingested data would not be saved."
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -32,13 +51,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install uv
-        run: pip install uv
+      - uses: astral-sh/setup-uv@v4
 
       - name: Install dependencies
         run: uv sync --frozen
 
-      - name: Run multi-source ingestion
+      - name: Run multi-source ingestion and save to Supabase
         env:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
@@ -46,10 +64,22 @@ jobs:
         run: |
           uv run python -m src.pipelines.ingestion.multi_source_ingest ingest_result.json
 
-      - name: Check ingestion result
+      - name: Summarize result
+        if: always()
         run: |
+          if [ ! -f ingest_result.json ]; then
+            echo "No ingest_result.json was written." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          r = json.load(open("ingest_result.json"))
+          print(f"**Features:** {r['total_features']}  ")
+          print(f"**Saved to Supabase:** {r.get('persisted', False)}  ")
+          for name, status in r["sources"].items():
+              print(f"- {name}: {status.get('status')} ({status.get('received', 0)}/{status.get('requested', 0)})")
+          PY
           TOTAL=$(python -c "import json; print(json.load(open('ingest_result.json'))['total_features'])")
-          echo "Total features ingested: $TOTAL"
           if [ "$TOTAL" -lt 3 ]; then
             echo "::warning::Low feature count ($TOTAL). Check data source availability."
           fi
@@ -61,3 +91,4 @@ jobs:
           name: ingest-result-${{ github.run_number }}
           path: ingest_result.json
           retention-days: 30
+          if-no-files-found: ignore

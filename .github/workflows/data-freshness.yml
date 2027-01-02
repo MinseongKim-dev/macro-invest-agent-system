@@ -1,0 +1,85 @@
+# .github/workflows/data-freshness.yml
+#
+# Alerts when the daily ingestion stops writing to Supabase.
+# Checks max(ingested_at) in feature_snapshots three hours after the daily
+# ingest. If the newest snapshot is older than 26 hours (or the check cannot
+# reach Supabase), the run fails and an issue labeled "data-stale" is opened or
+# updated. The issue is closed automatically when data is fresh again.
+#
+# Required secret: SUPABASE_DB_URL (same as daily-ingest.yml).
+#
+# Limitation: GitHub turns off scheduled workflows in repositories with no
+# activity for 60 days. That would stop both this check and the ingest, so the
+# alert cannot catch it. Re-enable both under Actions if that happens.
+
+name: Data Freshness Check
+
+on:
+  schedule:
+    # 09:00 UTC (18:00 KST), three hours after daily-ingest.yml
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  freshness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v4
+
+      - name: Check newest snapshot age
+        id: check
+        continue-on-error: true
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          FRESHNESS_MAX_AGE_HOURS: "26"
+        run: |
+          set -o pipefail
+          uv run --no-project --python 3.12 --with "psycopg[binary]>=3.3" \
+            python src/pipelines/ingestion/freshness_check.py | tee freshness.txt
+
+      - name: Open or update the data-stale issue
+        if: steps.check.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create data-stale --color D93F0B \
+            --description "Daily macro ingestion has not written fresh data" 2>/dev/null || true
+          {
+            echo "The freshness check failed on $(date -u +'%Y-%m-%d %H:%M UTC')."
+            echo
+            echo '```'
+            cat freshness.txt 2>/dev/null || echo "(no output)"
+            echo '```'
+            echo
+            echo "Run: $RUN_URL"
+            echo "Check the latest Daily Macro Data Ingestion run and the SUPABASE_DB_URL secret."
+          } > body.md
+          existing=$(gh issue list --label data-stale --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file body.md
+          else
+            gh issue create --title "Macro data is stale" --label data-stale --body-file body.md
+          fi
+
+      - name: Close the data-stale issue when fresh
+        if: steps.check.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list --label data-stale --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Fresh data again: $(cat freshness.txt)"
+          done
+
+      - name: Fail the run when data is stale
+        if: steps.check.outcome == 'failure'
+        run: exit 1

@@ -208,6 +208,12 @@ Aleph-One is a J.A.R.V.I.S.-style hybrid financial intelligence system. It inges
 - All timestamps stored and emitted in **KST (Asia/Seoul, +09:00)**
 - Background asyncio collector: starts on first SSE connect, cancels on last disconnect — zero idle overhead
 
+### Daily Macro Ingestion — Supabase
+- **One store** — FRED, Alpha Vantage and Yahoo Finance results are saved as one snapshot per run in the Supabase Postgres table `feature_snapshots` (schema: `supabase/migrations/`, row level security on).
+- **Scheduled job** — `.github/workflows/daily-ingest.yml` runs daily at 06:00 UTC and fails when nothing was collected or the save failed.
+- **Freshness alert** — `.github/workflows/data-freshness.yml` checks at 09:00 UTC; if the newest snapshot is older than 26 hours it fails and opens a `data-stale` issue, which it closes once fresh data arrives.
+- **Setup** — apply the migration to your Supabase project, then add the `SUPABASE_DB_URL` repository secret (Settings > Secrets and variables > Actions).
+
 ### Multi-Engine Intelligence Layer
 Three quantitative formulas from legendary investors, wired in sequence:
 

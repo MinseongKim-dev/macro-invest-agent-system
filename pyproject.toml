@@ -39,7 +39,7 @@ dependencies = [
     "sse-starlette>=3.4.4",
     "httpx>=0.28.1",
     "cryptography>=42.0.0",
-    "sentry-sdk[fastapi]>=2.31.0",
+    "sentry-sdk[fastapi]>=2.31.0,<3",  # 3.x removed profiles_sample_rate (src/main.py)
 ]
 
 [project.optional-dependencies]
