@@ -11,6 +11,9 @@
 #
 # Yahoo Finance doesn't need an API key.
 # The run fails when no features were collected or the Supabase save failed.
+# It also stores every published version of the FRED series from the last two
+# years in macro_observations (point_in_time.py); alfred-backfill.yml loads the
+# full history once.
 # .github/workflows/data-freshness.yml alerts when no snapshot arrives for 26h.
 
 name: Daily Macro Data Ingestion
@@ -63,6 +66,17 @@ jobs:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
         run: |
           uv run python -m src.pipelines.ingestion.multi_source_ingest ingest_result.json
+
+      - name: Save point-in-time FRED observations
+        env:
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "$FRED_API_KEY" ]; then
+            echo "::warning::FRED_API_KEY is not set; point-in-time observations were skipped."
+            exit 0
+          fi
+          uv run python -m src.pipelines.ingestion.point_in_time --mode daily
 
       - name: Summarize result
         if: always()
